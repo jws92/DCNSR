@@ -11,7 +11,7 @@ import argparse
 def center_crop_128(img):
     h, w = img.shape[:2]
     if h < 128 or w < 128:
-        # 이미지가 128보다 작으면 패딩이 필요할 수 있습니다.
+        # If image is smaller than 128, padding may be needed.
         img = cv2.copyMakeBorder(img, 0, max(0, 128-h), 0, max(0, 128-w), cv2.BORDER_CONSTANT, value=0)
         h, w = img.shape[:2]
 
@@ -23,32 +23,32 @@ def center_crop_128(img):
 def predict_tiled(self, img_bgr, tile_size=128, upscale=2):
     h, w, c = img_bgr.shape
     
-    # 1. 이미지가 tile_size의 배수가 되도록 패딩 (나중에 잘라냄)
+    # 1. Pad the image to be a multiple of tile_size (will be cropped later)
     pad_h = (tile_size - h % tile_size) % tile_size
     pad_w = (tile_size - w % tile_size) % tile_size
     img_padded = cv2.copyMakeBorder(img_bgr, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT)
     
     h_p, w_p, _ = img_padded.shape
     
-    # 2. 결과물을 담을 캔버스 생성 (결과 크기는 입력 * upscale)
+    # 2. Create a canvas for the result (output size = input * upscale)
     res_h, res_w = h_p * upscale, w_p * upscale
     result_canvas = np.zeros((res_h, res_w, c), dtype=np.uint8)
     
-    # 3. 타일 단위로 루프 실행
+    # 3. Loop through tiles
     for y in range(0, h_p, tile_size):
         for x in range(0, w_p, tile_size):
-            # 타일 추출
+            # Extract tile
             tile = img_padded[y:y+tile_size, x:x+tile_size, :]
             
-            # 단일 타일 추론 (위에서 만든 predict 함수 재사용)
-            # predict 내부에서 이미 128x128을 처리하도록 짜여 있어야 함
+            # Single tile inference (reuse predict function)
+            # predict should be designed to handle 128x128 already
             res_tile = self.predict(tile) 
             
-            # 결과 캔버스에 배치
+            # Place in result canvas
             result_canvas[y*upscale:(y+tile_size)*upscale, 
                           x*upscale:(x+tile_size)*upscale, :] = res_tile
             
-    # 4. 패딩되었던 영역 제거 후 최종 반환
+    # 4. Remove padded area and return final result
     final_res = result_canvas[:h*upscale, :w*upscale, :]
     return final_res
 
@@ -76,14 +76,14 @@ class DCNSR_TRT:
         logger = trt.Logger(trt.Logger.INFO)
         trt.init_libnvinfer_plugins(logger, namespace="")
         
-        # 2. 엔진 파일 로드 및 역직렬화
+        # 2. Load and deserialize engine file
         print(f"Loading TensorRT engine from {self.engine_path} ...")
         with open(self.engine_path, 'rb') as f, trt.Runtime(logger) as runtime:
             self.engine = runtime.deserialize_cuda_engine(f.read())
             
         self.context = self.engine.create_execution_context()
         
-        # 3. 입출력 텐서 바인딩 설정
+        # 3. Configure input/output tensor bindings
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
             dtype = np.dtype(trt.nptype(self.engine.get_tensor_dtype(name)))
@@ -94,16 +94,16 @@ class DCNSR_TRT:
                 
             shape = self.context.get_tensor_shape(name)
             
-            # 동적 해상도(Dynamic Shape) 대응: (-1)이 포함된 경우 Max 크기로 바인딩
+            # Support Dynamic Shape: bind to Max size if (-1) is present
             if is_input and -1 in shape:
                 profile_shape = self.engine.get_profile_shape(0, name)
                 # profile_shape = (min_shape, opt_shape, max_shape)
-                # 여기서는 테스트를 위해 최적(opt) 혹은 최대(max) 쉐이프를 지정합니다.
+                # Specify opt or max shape for testing here.
                 opt_shape = profile_shape[1] 
                 self.context.set_binding_shape(i, opt_shape)
                 shape = self.context.get_tensor_shape(name)
             
-            # GPU 메모리에 직접 텐서 할당 (Zero-copy)
+            # Allocate tensors directly in GPU memory (Zero-copy)
             tensor = torch.empty(tuple(shape), dtype=torch.float16 if self.fp16 else torch.float32, device=self.device)
             tensor_ptr = int(tensor.data_ptr())
             
@@ -142,18 +142,18 @@ class DCNSR_TRT:
         # 1. Pre-processing
         # ==========================================
         s = time.time()
-        # BGR -> RGB 변환
+        # BGR -> RGB conversion
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
         
-        # Numpy 배열을 PyTorch 텐서로 변환 후 GPU로 이동 (HWC -> CHW)
-        # 0~255 값을 0~1 사이로 정규화
+        # Convert Numpy array to PyTorch tensor and move to GPU (HWC -> CHW)
+        # Normalize values from 0~255 to 0~1
         img_tensor = torch.from_numpy(img_rgb).permute(2, 0, 1).unsqueeze(0).float().to(self.device) / 255.0
         
         if self.fp16:
             img_tensor = img_tensor.half()
             
-        # 주의: 입력 이미지의 해상도가 TRT 엔진의 shape과 다르면 여기서 에러가 발생합니다.
-        # 동적 배치를 지원하게 만들었다면 set_binding_shape을 업데이트해야 합니다.
+        # Note: An error will occur if the input resolution differs from the TRT engine shape.
+        # If dynamic batch is supported, set_binding_shape should be updated.
         self.inputs[0]['tensor'].copy_(img_tensor)
         
         tensors_ptr = [_input['tensor_ptr'] for _input in self.inputs] + \
@@ -165,7 +165,7 @@ class DCNSR_TRT:
         # ==========================================
         s = time.time()
         self.context.execute_v2(tensors_ptr)
-        torch.cuda.synchronize() # 정확한 시간 측정을 위한 동기화
+        torch.cuda.synchronize() # Synchronize for accurate time measurement
         print("Elapsed time for inference: %.2f ms" % ((time.time() - s) * 1000))
         
         # ==========================================
@@ -174,24 +174,24 @@ class DCNSR_TRT:
         s = time.time()
         res_tensor = self.outputs[0]['tensor']
         
-        # Batch 차원 제거 -> CHW를 HWC로 변환 -> 0~1 사이로 값 제한(clamp) -> 0~255 확장
+        # Remove batch dimension -> Convert CHW to HWC -> Clamp values to 0~1 -> Scale to 0~255
         out_tensor = res_tensor.squeeze(0).permute(1, 2, 0).clamp(0, 1) * 255.0
         
-        # GPU에서 CPU로 내리고 Numpy uint8 배열로 변환
+        # Move from GPU to CPU and convert to Numpy uint8 array
         out_img = out_tensor.cpu().numpy().astype(np.uint8)
         
-        # RGB -> BGR 변환 (저장용)
+        # RGB -> BGR conversion (for saving)
         out_img_bgr = cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR)
         print("Elapsed time for postprocessing: %.2f ms" % ((time.time() - s) * 1000))
         
         return out_img_bgr
     
-    # --- 추가: 중앙 크롭 모드 ---
+    # --- Addition: Center crop mode ---
     def predict_with_crop(self, img_bgr):
         cropped = center_crop_128(img_bgr)
         return self.predict(cropped)
 
-    # --- 추가: 타일링 모드 (전체 이미지 복원) ---
+    # --- Addition: Tiling mode (restore full image) ---
     def predict_full(self, img_bgr, upscale=2):
         tile_size = 128
         h, w, _ = img_bgr.shape
@@ -206,7 +206,7 @@ class DCNSR_TRT:
         for y in range(0, h_p, tile_size):
             for x in range(0, w_p, tile_size):
                 tile = img_padded[y:y+tile_size, x:x+tile_size, :]
-                res_tile = self.predict(tile) # 여기서 TRT 추론 발생
+                res_tile = self.predict(tile) # TRT inference happens here
                 result_canvas[y*upscale:(y+tile_size)*upscale, 
                               x*upscale:(x+tile_size)*upscale, :] = res_tile
                               
@@ -221,23 +221,23 @@ if __name__ == "__main__":
     parser.add_argument('--out', type=str, default='./result.png', help='Path to output image')
     args = parser.parse_args()
 
-    # 1. 모델 초기화
+    # 1. Model initialization
     model = DCNSR_TRT(engine_path=args.engine, plugin_path=args.plugin)
 
-    # 2. 이미지 로드
+    # 2. Load image
     img = cv2.imread(args.img)
     if img is None:
         raise ValueError(f"Failed to load image from {args.img}")
     
     print(f"Input image shape: {img.shape}")
 
-    # 3. 추론 수행
+    # 3. Perform inference
     print("\nStarting inference...")
     # result_img = model.predict(img)
     # result_img = model.predict_with_crop(img)
     result_img = model.predict_full(img)
 
-    # 4. 결과 저장
+    # 4. Save result
     cv2.imwrite(args.out, result_img)
     print(f"\nResult successfully saved to {args.out}")
     print(f"Output image shape: {result_img.shape}")
